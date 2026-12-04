@@ -654,9 +654,7 @@ doMacros' n inp =
         -> handleMacros n spos name ts <|> return inp
      Tok spos (CtrlSeq "end") _ : Tok _ Symbol "{" :
       Tok _ Word name : Tok _ Symbol "}" : ts
-        -> handleMacros n spos ("end" <> name) ts
-           <|> endOfMacroEnvironment name ts
-           <|> return inp
+        -> endOfMacroEnvironment spos name ts <|> return inp
      Tok _ (CtrlSeq "expandafter") _ : t : ts
         -> combineTok t <$> doMacros' n ts
      Tok spos (CtrlSeq name) _ : ts
@@ -678,14 +676,55 @@ doMacros' n inp =
     matchPattern toks = try $ mapM_ matchPatternTok toks
 
     -- as in TeX, a space in a \def's parameter text matches a run of
-    -- spaces including at most one line end, and a control sequence
-    -- matches regardless of the spaces that follow it:
+    -- spaces including at most one line end, a control sequence
+    -- matches regardless of the spaces that follow it, \par also
+    -- matches a blank line, and letters may match part of a word:
     matchPatternTok (Tok _ Spaces _) =
       (skipMany1 whitespace *> optional (endline *> skipMany whitespace))
         <|> (endline *> skipMany whitespace)
+    matchPatternTok (Tok _ (CtrlSeq "par") _) =
+      void (satisfyTok isParTok) <|> void parArg
+     where
+      isParTok (Tok _ (CtrlSeq "par") _) = True
+      isParTok _                         = False
     matchPatternTok (Tok _ toktype@(CtrlSeq _) _) =
       void $ satisfyTok (\(Tok _ toktype' _) -> toktype == toktype')
+    matchPatternTok (Tok _ Word w) = matchWord w
     matchPatternTok t = void $ matchTok t
+
+    matchWord w = do
+      Tok pos _ t <- satisfyTok $ \case
+        Tok _ Word t -> not (T.null t) &&
+                        (w `T.isPrefixOf` t || t `T.isPrefixOf` w)
+        _ -> False
+      if T.length t > T.length w
+         then pushBack $ Tok (incSourceColumn pos (T.length w)) Word
+                             (T.drop (T.length w) t)
+         else unless (t == w) $ matchWord (T.drop (T.length t) w)
+
+    pushBack t = do
+      TokStream macrosExpanded toks <- getInput
+      setInput $ TokStream macrosExpanded (t : toks)
+
+    -- a token of an argument delimited by the parameter text toks; as
+    -- in TeX, where each letter is a token, a word is taken a letter
+    -- at a time when the delimiter starts with a letter, so that the
+    -- delimiter can be found inside it:
+    argTok (Tok _ Word _ : _) = do
+      tk <- anyTok
+      case tk of
+        Tok pos Word t
+          | (c, cs) <- T.splitAt 1 t, not (T.null cs) -> do
+              pushBack $ Tok (incSourceColumn pos 1) Word cs
+              return $ Tok pos Word c
+        _ -> return tk
+    argTok _ = anyTok
+
+    -- joins the letters of a word taken a letter at a time:
+    joinWords (Tok pos Word a : Tok _ Word b : ts) =
+      joinWords (Tok pos Word (a <> b) : ts)
+    joinWords (t : ts) = t : joinWords ts
+    joinWords [] = []
 
     -- the first parameter is the number of the next argument
     -- to be bound (needed for the argspecs that don't carry an
@@ -696,9 +735,15 @@ doMacros' n inp =
        getargs num argmap rest
     getargs _ argmap (ArgNum i : Pattern toks : rest) =
       try $ do
-        x <- mconcat <$> manyTill (bracedNoSp <|> ((:[]) <$> anyTok))
+        x <- manyTill ((Left <$> withRaw (try bracedNoSp))
+                         <|> (Right <$> argTok toks))
                   (matchPattern toks)
-        getargs (i + 1) (M.insert i x argmap) rest
+        -- as in TeX, the braces around a whole argument are removed,
+        -- but not those of a group in it:
+        let x' = case x of
+                   [Left (inner, _)] -> inner
+                   _ -> joinWords $ concatMap (either snd (:[])) x
+        getargs (i + 1) (M.insert i x' argmap) rest
     getargs _ argmap (ArgNum i : rest) = do
       x <- try $ sp >> (bracedOrToken <|> parArg)
       getargs (i + 1) (M.insert i x argmap) rest
@@ -777,14 +822,19 @@ doMacros' n inp =
         Tok spos (CtrlSeq x) (txt <> " ") : acc
     addTok _ _ spos t acc = setpos spos t : acc
 
-    -- \begin{name} expands the macro \name, if there is one. As in
-    -- LaTeX, where \end{name} calls \endname only if it is defined,
-    -- the \end{name} of such an environment is dropped when there is
-    -- no macro \endname (e.g. after \def\proof{...}):
-    endOfMacroEnvironment name ts = do
+    -- \begin{name} expands the macro \name, if there is one, and
+    -- \end{name} then expands \endname.  As in LaTeX, where
+    -- \end{name} calls \endname only if it is defined, the \end{name}
+    -- of such an environment is dropped when there is no macro \endname
+    -- (e.g. after \def\proof{...}).  If there is no macro \name, the
+    -- environment is not a macro, and its \end{name} is kept even when
+    -- \endname is defined (e.g. after \renewcommand\endproof{...}):
+    endOfMacroEnvironment spos name ts = do
       (macros :| _ ) <- sMacros <$> getState
-      guard $ M.member name macros && not (M.member ("end" <> name) macros)
-      doMacros' n ts
+      guard $ M.member name macros
+      if M.member ("end" <> name) macros
+         then handleMacros n spos ("end" <> name) ts
+         else doMacros' n ts
 
     handleMacros n' spos name ts = do
       when (n' > 20)  -- detect macro expansion loops

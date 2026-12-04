@@ -428,6 +428,22 @@ unescapeURL t =
            _ -> xs <> "\\" <> unescapeURL rest
   where isEscapable c = T.any (== c) "#$%&~_^\\{}"
 
+-- | Text font commands such as @\\textit@, with the formatting of
+-- their contents.
+textFontCommands :: [(Text, Inlines -> Inlines)]
+textFontCommands =
+  [ ("emph", emph)
+  , ("textit", emph)
+  , ("textsl", emph)
+  , ("textsc", smallcaps)
+  , ("textsf", spanWith ("",["sans-serif"],[]))
+  , ("textmd", spanWith ("",["medium"],[]))
+  , ("textrm", spanWith ("",["roman"],[]))
+  , ("textup", spanWith ("",["upright"],[]))
+  , ("textbf", strong)
+  , ("textnormal", spanWith ("",["nodecor"],[]))
+  ]
+
 inlineCommands :: PandocMonad m => M.Map Text (LP m Inlines)
 inlineCommands = M.unions
   [ accentCommands tok
@@ -452,21 +468,12 @@ inlineCommands = M.unions
     res <- p
     updateState (\s -> s{ sLigatures = oldLigatures })
     pure res
-  rest = M.fromList
-    [ ("emph", extractSpaces emph <$> tok)
-    , ("textit", extractSpaces emph <$> tok)
-    , ("textsl", extractSpaces emph <$> tok)
-    , ("textsc", extractSpaces smallcaps <$> tok)
-    , ("textsf", extractSpaces (spanWith ("",["sans-serif"],[])) <$> tok)
-    , ("textmd", extractSpaces (spanWith ("",["medium"],[])) <$> tok)
-    , ("textrm", extractSpaces (spanWith ("",["roman"],[])) <$> tok)
-    , ("textup", extractSpaces (spanWith ("",["upright"],[])) <$> tok)
-    , ("texttt", formatCode nullAttr <$> disableLigatures tok)
+  rest = M.fromList $
+    [ (name, extractSpaces f <$> tok) | (name, f) <- textFontCommands ] ++
+    [ ("texttt", formatCode nullAttr <$> disableLigatures tok)
     , ("alert", skipopts >> spanWith ("",["alert"],[]) <$> tok) -- beamer
     , ("textsuperscript", extractSpaces superscript <$> tok)
     , ("textsubscript", extractSpaces subscript <$> tok)
-    , ("textbf", extractSpaces strong <$> tok)
-    , ("textnormal", extractSpaces (spanWith ("",["nodecor"],[])) <$> tok)
     , ("underline", underline <$> tok)
     , ("mbox", rawInlineOr "mbox" $ processHBox <$> tok)
     , ("hbox", rawInlineOr "hbox" $ processHBox <$> tok)
@@ -1123,7 +1130,8 @@ insertIncluded f = do
 authors :: PandocMonad m => LP m ()
 authors = try $ do
   bgroup
-  let oneAuthor = blocksToInlines' . B.toList . mconcat <$> many1 block
+  let oneAuthor = blocksToInlines' . B.toList . mconcat <$>
+                    many1 (notFollowedBy (controlSeq "and") *> block)
   auths <- sepBy oneAuthor (controlSeq "and")
   egroup
   addMeta "author" (map trimInlines auths)
@@ -1220,7 +1228,7 @@ unmatchedGroupDelimiter = mempty <$ satisfyTok isDelim
 blockCommand :: PandocMonad m => LP m Blocks
 blockCommand = try $ do
   Tok _ (CtrlSeq name) txt <- anyControlSeq
-  guard $ name /= "begin" && name /= "end" && name /= "and"
+  guard $ name /= "begin" && name /= "end"
   guard $ not (isGroupDelimiter name)
   star <- option "" ("*" <$ symbol '*' <* sp)
   let name' = name <> star
@@ -1293,6 +1301,16 @@ hboxBlocks = try $ do
   updateState $ \st -> st{ sInTableCell = oldInTableCell }
   return res
 
+-- | The contents of a text font command such as @\\textit@ that
+-- cannot be read as inlines, such as a list, read as blocks with the
+-- formatting applied to their text.
+fontBlocks :: PandocMonad m => (Inlines -> Inlines) -> LP m Blocks
+fontBlocks f = walk format <$> hboxBlocks
+  where
+    format (Para ils) = Para $ toList $ f $ fromList ils
+    format (Plain ils) = Plain $ toList $ f $ fromList ils
+    format b = b
+
 -- | A package's definition command, such as @\\newcolumntype@, which
 -- produces no output.  With @raw_tex@ it is kept as raw LaTeX.
 packageDefinition :: PandocMonad m => Text -> LP m () -> LP m Blocks
@@ -1332,6 +1350,9 @@ blockCommands = M.fromList $
    [ ("newcolumntype", packageDefinition "newcolumntype" $
         definitionArg *> skipopts *> definitionArg)
    ] ++
+   [ (name, fontBlocks f)
+   | (name, f) <- ("texttt", formatCode nullAttr) : ("underline", underline)
+                  : textFontCommands ] ++
    [ (name, packageDefinition name tcolorboxDefinition)
    | name <- [ "newtcolorbox", "renewtcolorbox", "newtcbox", "renewtcbox"
              , "newtcblisting", "renewtcblisting"
@@ -1356,7 +1377,8 @@ blockCommands = M.fromList $
            >>= addMeta "address")
         <|> (grouped block >>= addMeta "address")))
    , ("signature", mempty <$ (skipopts *> authors))
-   , ("date", mempty <$ (skipopts *> tok >>= addMeta "date"))
+   , ("date", mempty <$ (skipopts *> (tok >>= addMeta "date")
+                          <|> (grouped block >>= addMeta "date")))
    , ("newtheorem", newtheorem)
    , ("theoremstyle", theoremstyle)
    -- KOMA-Script metadata commands
