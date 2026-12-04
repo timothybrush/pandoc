@@ -470,7 +470,8 @@ inlineCommands = M.unions
     , ("underline", underline <$> tok)
     , ("mbox", rawInlineOr "mbox" $ processHBox <$> tok)
     , ("hbox", rawInlineOr "hbox" $ processHBox <$> tok)
-    , ("vbox", rawInlineOr "vbox" tok)
+    , ("vbox", rawInlineOr "vbox" vboxInlines)
+    , ("vrule", rawInlineOr "vrule" (mempty <$ ruleSpecs))
     -- plain TeX font setup, which produces no output
     , ("font", fontSetup "font" fontDeclaration)
     , ("newfam", fontSetup "newfam" (void (sp *> anyControlSeq)))
@@ -875,6 +876,12 @@ processHBox = walk convert
     convert LineBreak = Str ""
     convert x         = x
 
+-- | The contents of a @\\vbox@ read as inlines.  A rule drawn in it
+-- with @\\hrule@, as in a box drawn as an end-of-proof mark, is
+-- skipped.
+vboxInlines :: PandocMonad m => LP m Inlines
+vboxInlines = tokWith (inline <|> (mempty <$ (controlSeq "hrule" *> ruleSpecs)))
+
 isBlockCommand :: Text -> Bool
 isBlockCommand s =
   s `M.member` (blockCommands :: M.Map Text (LP PandocPure Blocks))
@@ -1270,8 +1277,9 @@ parbox = try $ do
   updateState $ \st -> st{ sInTableCell = oldInTableCell }
   return res
 
--- | The contents of an @\\hbox@ or @\\mbox@ that cannot be read as
--- inlines, such as a @\\parbox@, read as blocks.  Contents that can be
+-- | The contents of a box such as an @\\hbox@, @\\mbox@ or
+-- @\\centerline@ that cannot be read as inlines, such as a
+-- @\\parbox@ or a table, read as blocks.  Contents that can be
 -- read as inlines, and any box with @raw_tex@, are left to the inline
 -- command.
 hboxBlocks :: PandocMonad m => LP m Blocks
@@ -1332,6 +1340,7 @@ blockCommands = M.fromList $
    [ ("par", mempty <$ skipopts)
    , ("addtocounter", addtocounter)
    , ("parbox",  parbox)
+   , ("vbox", notFollowedBy (void vboxInlines) *> hboxBlocks)
    , ("hbox", hboxBlocks)
    , ("mbox", hboxBlocks)
    , ("title", mempty <$ (skipopts *>
@@ -1391,11 +1400,13 @@ blockCommands = M.fromList $
    , ("pfbreak", pure horizontalRule)
    , ("pfbreak*", pure horizontalRule)
    --
-   , ("hrule", pure horizontalRule)
+   , ("hrule", horizontalRule <$ ruleSpecs)
    , ("rule", rule)
    , ("item", looseItem)
    , ("documentclass", skipopts *> braced *> preamble)
-   , ("centerline", para . trimInlines <$> (skipopts *> tok))
+   , ("centerline", skipopts *>
+        ((divWith ("", ["center"], []) <$> hboxBlocks)
+          <|> (para . trimInlines <$> tok)))
    , ("caption", mempty <$ setCaption block inline)
    , ("bibliography", mempty <$ (skipopts *> braced >>=
          addMeta "bibliography" . splitBibs . untokenize))

@@ -73,6 +73,7 @@ module Text.Pandoc.Readers.LaTeX.Parsing
   , grouped
   , braced
   , braced'
+  , bracedNoSp
   , bracedUrl
   , bracedOrToken
   , bracketed
@@ -80,6 +81,7 @@ module Text.Pandoc.Readers.LaTeX.Parsing
   , verbTok
   , parenWrapped
   , dimenarg
+  , ruleSpecs
   , ignore
   , withRaw
   , keyvals
@@ -642,6 +644,11 @@ doMacros = do
 doMacros' :: PandocMonad m => Int -> [Tok] -> LP m [Tok]
 doMacros' n inp =
   case inp of
+     -- as in TeX, \expandafter\def\csname name\endcsname expands
+     -- \csname once, to \name, and does not expand \name itself:
+     Tok _ (CtrlSeq "expandafter") _ : t
+       : ts@(Tok _ (CtrlSeq "csname") _ : ts')
+        -> combineTok t <$> (trySpecialMacro "csname" ts' <|> doMacros' n ts)
      Tok spos (CtrlSeq "begin") _ : Tok _ Symbol "{" :
       Tok _ Word name : Tok _ Symbol "}" : ts
         -> handleMacros n spos name ts <|> return inp
@@ -1781,6 +1788,23 @@ skiparg = void (try dimenRegister) <|> void dimenarg
     isFactorTok (Tok _ Word t) = T.all isDigit t
     isFactorTok (Tok _ Symbol ".") = True
     isFactorTok _ = False
+
+-- | The rule specifications after @\\hrule@ or @\\vrule@, such as
+-- @height 1ex width0.6pt@.
+ruleSpecs :: PandocMonad m => LP m ()
+ruleSpecs = skipMany $ try $ do
+  optional sp
+  Tok pos _ w <- satisfyTok isWordTok
+  let (keyword, rest) = T.span isLetter w
+  guard $ keyword `elem` ["width", "height", "depth"]
+  -- the dimension may begin in the same word, as in height0.6pt:
+  unless (T.null rest) $ do
+    TokStream macrosExpanded inp <- getInput
+    setInput $ TokStream macrosExpanded
+             $ Tok (incSourceColumn pos (T.length keyword)) Word rest : inp
+  void dimenarg
+  -- as in TeX, a space after the dimension is skipped:
+  sp
 
 ignore :: (Monoid a, PandocMonad m) => Text -> ParsecT s u m a
 ignore raw = do
