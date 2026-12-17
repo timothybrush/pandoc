@@ -11,7 +11,6 @@ packages:
 extra-deps:
 - insert-ordered-containers-0.4
 - hslua-2.5.0
-- hslua-aeson-2.3.2.1
 - hslua-module-doclayout-1.2.1.1
 - hslua-module-path-1.2.0
 - hslua-module-text-1.2.0
@@ -21,18 +20,18 @@ extra-deps:
 - hslua-objectorientation-2.5.0
 - hslua-packaging-2.4.1
 - hslua-typing-0.2.0
-- skylighting-0.16.1
-- skylighting-core-0.16.1
+- skylighting-0.16.1.1
+- skylighting-core-0.16.1.1
 - skylighting-format-blaze-html-0.1.3
 - typst-symbols-0.3
 - zip-archive-0.5
 - asciidoc-0.1.1.1
-- yamlet-1.0.0.1
+- yamlet-1.0.0.2
 - yamlet-aeson-1.0.0.1
 - ipynb-0.3
-- typst-0.12.2
-- citeproc-0.14.2.1
-- texmath-0.13.4
+- typst-0.12.3
+- citeproc-0.14.3
+- texmath-0.13.5
 - doctemplates-0.12
 - doclayout-0.6.1
 - commonmark-0.4
@@ -48,7 +47,7 @@ extra-deps:
 
 ghc-options:
    "$locals": -fhide-source-paths -Wno-missing-home-modules
-resolver: lts-24.66
+resolver: lts-24.72
 nix:
   packages:
   - pkg-config
