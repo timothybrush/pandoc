@@ -31,8 +31,9 @@ import Text.Pandoc.Readers.Doc.Bytes
 -- | The version of the file format.  'Word8' covers Word 97 and later,
 -- the format described by [MS-DOC]; the others are older formats, whose
 -- FIBs are normalized here to the Word 97 layout, except that Word for DOS
--- files have no FIB and are read by "Text.Pandoc.Readers.Doc.Dos".
-data WordVersion = WordDos | Word1 | Word2 | Word6 | Word8
+-- and Word for Macintosh (4 and 5) files are read by
+-- "Text.Pandoc.Readers.Doc.Dos" and "Text.Pandoc.Readers.Doc.Mac".
+data WordVersion = WordDos | WordMac | Word1 | Word2 | Word6 | Word8
   deriving (Show, Eq, Ord)
 
 data Fib = Fib
@@ -48,6 +49,8 @@ data Fib = Fib
   , fibTable1     :: Bool   -- ^ table stream is @1Table@ (else @0Table@)
   , fibEncrypted  :: Bool
   , fibObfuscated :: Bool
+  , fibMacText    :: Bool   -- ^ 8-bit text is MacRoman (Word 6 or earlier)
+  , fibMacTables  :: Bool   -- ^ the same for strings outside the text
   , fibCcpText    :: Int
   , fibCcpFtn     :: Int
   , fibCcpHdd     :: Int
@@ -138,7 +141,11 @@ fibStart version = do
   nFib <- getWord16le
   skip 6                   -- nProduct, lid, pnNext
   flags <- getWord16le
-  skip 12                  -- nFibBack, lKey, envr, chse, chseTables
+  skip 8                   -- nFibBack, lKey, envr
+  -- character sets of the text and of other strings: 0 for the Windows
+  -- one, 0x100 for the Macintosh one
+  chse <- getWord16le
+  chseTables <- getWord16le
   fcMin <- fromIntegral <$> getInt32le
   fcMac <- fromIntegral <$> getInt32le
   skip 20                  -- cbMac, four reserved longs
@@ -155,6 +162,8 @@ fibStart version = do
              , fibTable1 = False
              , fibEncrypted = flags .&. 0x0100 /= 0
              , fibObfuscated = False
+             , fibMacText = chse == 0x0100
+             , fibMacTables = chseTables == 0x0100
              , fibCcpText = ccpText, fibCcpFtn = ccpFtn, fibCcpHdd = ccpHdd
              , fibCcpMcr = ccpMcr, fibCcpAtn = ccpAtn, fibCcpEdn = ccpEdn
              , fibCcpTxbx = ccpTxbx, fibCcpHdrTxbx = ccpHdrTxbx
@@ -241,6 +250,8 @@ fib8 = do
              , fibTable1 = flags .&. 0x0200 /= 0
              , fibEncrypted = flags .&. 0x0100 /= 0
              , fibObfuscated = flags .&. 0x8000 /= 0
+             , fibMacText = False
+             , fibMacTables = False
              , fibCcpText = ccpText
              , fibCcpFtn = ccpFtn
              , fibCcpHdd = ccpHdd

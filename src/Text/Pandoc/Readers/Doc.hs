@@ -18,7 +18,8 @@ and 2.0, which are not compound files and whose stylesheets (including
 character formatting from styles) are not read.  Their structures are
 normalized to the Word 97 ones as they are read ("Text.Pandoc.Readers.Doc.Fib",
 "Text.Pandoc.Readers.Doc.Sprm").  Word for DOS files, which have a
-different structure, are read by "Text.Pandoc.Readers.Doc.Dos".
+different structure, are read by "Text.Pandoc.Readers.Doc.Dos", and Word
+for Macintosh 4 and 5 files by "Text.Pandoc.Readers.Doc.Mac".
 
 The file is converted to the intermediate representation used by the
 docx reader ("Text.Pandoc.Readers.Docx.Parse"), which is then converted
@@ -62,6 +63,7 @@ import Text.Pandoc.Readers.Doc.Dos
 import Text.Pandoc.Readers.Doc.Fib
 import Text.Pandoc.Readers.Doc.Fkp
 import Text.Pandoc.Readers.Doc.Lists
+import Text.Pandoc.Readers.Doc.Mac
 import Text.Pandoc.Readers.Doc.Pieces
 import Text.Pandoc.Readers.Doc.Picture
 import Text.Pandoc.Readers.Doc.Props
@@ -78,13 +80,18 @@ readDoc opts bs
       dos <- orThrow (readDosDoc strict) >>= addStyleSheet
       when (dosCodePage dos `notElem` [0, 437, 850]) $
         report $ UnsupportedCodePage (dosCodePage dos)
-      let addField _ "" = id
-          addField name val = setMeta name (text val)
-      addField "title" (dosTitle dos) . addField "author" (dosAuthor dos)
+      addSummary (dosTitle dos) (dosAuthor dos)
         <$> toPandoc (rangeToBodyParts (dosEnv dos) (0, dosCcpText dos))
+  | isMacWord strict = do
+      mac <- orThrow (readMacDoc strict)
+      addSummary (macTitle mac) (macAuthor mac)
+        <$> toPandoc (rangeToBodyParts (macEnv strict mac) (0, macCcpText mac))
   | otherwise = orThrow (parseDoc strict) >>= toPandoc
   where
     strict = BL.toStrict bs
+    addSummary title author = addField "title" title . addField "author" author
+    addField _ "" = id
+    addField name val = setMeta name (text val)
     orThrow = either (throwError . PandocParseError . ("doc: " <>)) return
     toPandoc parts = uncurry Pandoc <$>
       docxToOutput opts (Docx (Document mempty (Body parts)))
@@ -123,6 +130,7 @@ addStyleSheet dos
 data DocEnv = DocEnv
   { envWordDoc :: B.ByteString
   , envVersion :: WordVersion
+  , envCharset :: Charset       -- ^ character set of 8-bit text
   , envData    :: B.ByteString  -- ^ the Data stream (pictures), if any
   , envDrawings :: Drawings     -- ^ pictures for floating shapes
   , envShapes  :: IM.IntMap (Int, Int, Int)
@@ -177,9 +185,10 @@ parseDoc strict = do
   when (fibEncrypted fib) $ Left "encrypted documents are not supported"
   let version = fibVersion fib
   clx <- readPieces fib table
-  styles <- readStylesheet version table (fcLcb fib FcStshf)
+  styles <- readStylesheet fib table (fcLcb fib FcStshf)
   let env = DocEnv { envWordDoc = wordDoc
                    , envVersion = version
+                   , envCharset = textCharset fib
                    , envData = dataStream
                    , envDrawings = readDrawings table wordDoc
                                      (fcLcb fib FcDggInfo)
@@ -207,19 +216,22 @@ parseDoc strict = do
                            fibCcpMcr fib + fibCcpAtn fib)
                           (fcLcb fib FcPlcfendRef) (fcLcb fib FcPlcfendTxt))
                    , envEvents = IM.fromListWith (flip (++))
-                       (readBookmarks table (fcLcb fib FcSttbfBkmk)
+                       (readBookmarks decodeName table (fcLcb fib FcSttbfBkmk)
                           (fcLcb fib FcPlcfBkf) ++ commentEvents)
                    , envComments = comments
                    , envRMarkAuthors = map fst
-                       (readSttb table (fcLcb fib FcSttbfRMark)) }
+                       (readSttb decodeName table (fcLcb fib FcSttbfRMark)) }
+      decodeName = decodeCharset (tableCharset fib)
       (comments, commentEvents) = readComments table fib
   return $ rangeToBodyParts env (0, fibCcpText fib)
 
--- | The environment for a Word for DOS file.
-dosEnv :: DosDoc -> DocEnv
-dosEnv dos = DocEnv
-  { envWordDoc = dosWordDoc dos
-  , envVersion = WordDos
+-- | An environment for a file of the given version with the given contents,
+-- without any text.
+emptyEnv :: WordVersion -> B.ByteString -> DocEnv
+emptyEnv version contents = DocEnv
+  { envWordDoc = contents
+  , envVersion = version
+  , envCharset = Cp1252
   , envData = B.empty
   , envDrawings = readDrawings B.empty B.empty (0, 0)
   , envShapes = IM.empty
@@ -227,19 +239,43 @@ dosEnv dos = DocEnv
   , envFonts = IM.empty
   , envTextWidth = 9360
   , envNested = False
-  , envClx = dosClx dos
+  , envClx = Clx { clxGrpprls = [], clxPieces = [] }
+  , envStyles = Stylesheet IM.empty
+  , envChpx = mempty
+  , envPapx = mempty
+  , envLists = readLists B.empty (0, 0) (0, 0)
+  , envNotes = IM.empty
+  , envEvents = IM.empty
+  , envComments = IM.empty
+  , envRMarkAuthors = [] }
+
+-- | The environment for a Word for Macintosh 4 or 5 file.
+macEnv :: B.ByteString -> MacDoc -> DocEnv
+macEnv contents mac = (emptyEnv WordMac contents)
+  { envCharset = MacWord
+  , envFonts = macFonts mac
+  , envTextWidth = macTextWidth mac
+  , envClx = macClx mac
+  , envStyles = macStyles mac
+  , envChpx = macChpxRuns mac
+  , envPapx = macPapxRuns mac
+  , envNotes = IM.fromList [ (ref, (FootnoteKind, range))
+                           | (ref, range) <- macNotes mac ] }
+
+-- | The environment for a Word for DOS file.
+dosEnv :: DosDoc -> DocEnv
+dosEnv dos = (emptyEnv WordDos (dosWordDoc dos))
+  { envClx = dosClx dos
   , envStyles = dosStyles dos
   , envChpx = dosChpx dos
   , envPapx = dosPapx dos
-  , envLists = readLists B.empty (0, 0) (0, 0)
   , envNotes = IM.fromList [ (dnRef n, (FootnoteKind, dnRange n))
                            | n <- dosNotes dos, not (dnAnnotation n) ]
     -- annotations become comments, without an author or range
   , envEvents = IM.fromList [ (dnRef n, [TCommentStart i, TCommentEnd i])
                             | (i, n) <- annotations ]
   , envComments = IM.fromList [ (i, ("", Nothing, dnRange n))
-                              | (i, n) <- annotations ]
-  , envRMarkAuthors = [] }
+                              | (i, n) <- annotations ] }
   where
     annotations = zip [0 ..] (filter dnAnnotation (dosNotes dos))
 
@@ -258,9 +294,10 @@ readNotes table kind base refPlc txtPlc =
 
 -- | Bookmark starts, as tokens keyed by CP.  (Bookmark ends are not
 -- needed: the docx representation only records the start.)
-readBookmarks :: B.ByteString -> (Int, Int) -> (Int, Int) -> [(Int, [Tok])]
-readBookmarks table sttb plcfBkf =
-  let names = map fst (readSttb table sttb)
+readBookmarks :: (B.ByteString -> Text) -> B.ByteString -> (Int, Int)
+              -> (Int, Int) -> [(Int, [Tok])]
+readBookmarks decode table sttb plcfBkf =
+  let names = map fst (readSttb decode table sttb)
       (starts, _) = readPlc table plcfBkf 4
   in [ (cp, [TBookmark name]) | (cp, name) <- zip starts names
                               , not (T.null name) ]
@@ -287,10 +324,12 @@ readComments table fib =
     (refCps, atrds) = readPlc table (fcLcb fib FcPlcfandRef) (if old then 20 else 30)
     (txtCps, _) = readPlc table (fcLcb fib FcPlcfandTxt) 0
     base = fibCcpText fib + fibCcpFtn fib + fibCcpHdd fib + fibCcpMcr fib
+    decodeName = decodeCharset (tableCharset fib)
     owners = if old
-                then readPascalStrings table (fcLcb fib FcGrpXstAtnOwners)
+                then readPascalStrings decodeName table (fcLcb fib FcGrpXstAtnOwners)
                 else readXsts table (fcLcb fib FcGrpXstAtnOwners)
-    tags = [ fromIntegral t | (_, extra) <- readSttb table (fcLcb fib FcSttbfAtnBkmk)
+    tags = [ fromIntegral t | (_, extra) <- readSttb decodeName table
+                                                  (fcLcb fib FcSttbfAtnBkmk)
                             , Right t <- [i32 extra 2] ] :: [Int]
     (bkfCps, fbkfs) = readPlc table (fcLcb fib FcPlcfAtnBkf) 4
     (bklCps, _) = readPlc table (fcLcb fib FcPlcfAtnBkl) 0
@@ -394,8 +433,9 @@ readTextboxes table base plc =
 
 -- | An array of 8-bit strings, each with a one-byte count, filling the
 -- given range (the comment authors before Word 97).
-readPascalStrings :: B.ByteString -> (Int, Int) -> [Text]
-readPascalStrings table (fc, lcb) =
+readPascalStrings :: (B.ByteString -> Text) -> B.ByteString -> (Int, Int)
+                  -> [Text]
+readPascalStrings decode table (fc, lcb) =
   case slice fc lcb table of
     Left _ -> []
     Right bs -> go bs
@@ -403,7 +443,7 @@ readPascalStrings table (fc, lcb) =
     go bs = case B.uncons bs of
       Just (cch, rest) ->
         let (str, rest') = B.splitAt (fromIntegral cch) rest
-        in decodeLatin1 str : go rest'
+        in decode str : go rest'
       Nothing -> []
 
 -- | Convert a nested range (a note, comment, or text box) to body parts.
@@ -435,16 +475,18 @@ rangeToBodyParts env range =
          $ tokenize env range
 
 -- | Give a helpful error for files in unsupported older formats: Windows
--- Write and Word for the Macintosh (before version 6).
+-- Write and Word for the Macintosh (before version 4).
 checkOldFormats :: B.ByteString -> Either Text ()
 checkOldFormats bs =
   case B.unpack (B.take 2 bs) of
     -- (Word for DOS has the same signature, but see 'isDosWord')
     [0x31, 0xBE] -> unsupported "Windows Write"
     [0x32, 0xBE] -> unsupported "Windows Write"        -- with OLE objects
-    [0xFE, 0x32] -> unsupported "Word for Macintosh"   -- version 1
-    [0xFE, 0x34] -> unsupported "Word for Macintosh"   -- version 3
-    [0xFE, 0x37] -> unsupported "Word for Macintosh"   -- versions 4 and 5
+    [0xFE, 0x32] -> unsupported "Word for Macintosh 1"
+    [0xFE, 0x34] -> unsupported "Word for Macintosh 3"
+    -- (we read versions 4 and 5, but this must be something else with the
+    -- same signature; see 'isMacWord')
+    [0xFE, 0x37] -> unsupported "Word for Macintosh"
     _ -> Right ()
   where
     unsupported fmt = Left $ fmt <> " documents are not supported; " <>
@@ -899,7 +941,7 @@ anldLevel env pp = do
       after = maybe 0 fromIntegral (B.indexMaybe anld 2)
       start = either (const 1) fromIntegral (u16 anld 10)
       rgch = B.drop 20 anld
-      chars = decodeLatin1 . B.take 32
+      chars = decodeCharset (envCharset env) . B.take 32
       ilvl = if n <= 9 then n - 1 else 0
       isBullet = nfc == 23 || n == 11
       number = if isBullet || nfc == 0xFF
@@ -1010,7 +1052,9 @@ textToParParts env cp paraIstd sprms t
     -- (0x01 with sprmCFData is field data, not a picture)
     isPicture = cpSpec final && not (cpData final) && T.any (== '\x01') t
     picture = maybe [] (pure . pictureToDrawing) $
-      cpPicLoc final >>= readPicture (envData env) (envWordDoc env)
+      cpPicLoc final >>= if envVersion env == WordMac
+                            then readMacPicture (envWordDoc env)
+                            else readPicture (envData env) (envWordDoc env)
     ss = envStyles env
     trackChanges = deletion . insertion
     insertion part
@@ -1047,8 +1091,12 @@ textToParParts env cp paraIstd sprms t
                 T.singleton (maybe c (\f -> fromMaybe c (symbolChar f c))
                                      (fontOf ftc))
               _ -> case fontOf (cpFtc final) of
-                     Just f -> T.map (\c -> fromMaybe c (symbolChar f c)) t
+                     Just f -> T.map (\c -> fromMaybe c
+                                              (symbolChar f (symbolCode c))) t
                      Nothing -> t
+    symbolCode = if envCharset env `elem` [MacRoman, MacWord]
+                    then macRomanCode
+                    else id
     elems = textToRunElems text'
 
 -- | The Unicode character for a character in a symbol font.  The

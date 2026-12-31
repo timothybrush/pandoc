@@ -15,7 +15,11 @@ module Text.Pandoc.Readers.Doc.Pieces
   ( Piece(..)
   , Charset(..)
   , Clx(..)
+  , textCharset
+  , tableCharset
+  , decodeCharset
   , decodeDos
+  , macRomanCode
   , readClx
   , readPieces
   , cpText
@@ -52,7 +56,16 @@ data Charset
   | Cp1252           -- ^ Windows-1252 (Word 6 and earlier)
   | DosCodePage Int  -- ^ a DOS code page, with the special characters of
                      -- Word for DOS (see 'decodeDos')
+  | MacRoman         -- ^ MacRoman (Word 6 for Macintosh)
+  | MacWord          -- ^ MacRoman, with the special characters of Word for
+                     -- Macintosh 4 and 5 (see 'decodeMacWord')
   deriving (Show, Eq)
+
+-- | The character set of 8-bit text, and that of 8-bit strings outside the
+-- text, in Word 6 and earlier.
+textCharset, tableCharset :: Fib -> Charset
+textCharset fib = if fibMacText fib then MacRoman else Cp1252
+tableCharset fib = if fibMacTables fib then MacRoman else Cp1252
 
 data Clx = Clx
   { clxGrpprls :: [B.ByteString]  -- ^ from the Prc records, for Prm1
@@ -64,9 +77,9 @@ data Clx = Clx
 -- the text is a single run of 8-bit characters from fcMin to fcMac.
 readPieces :: Fib -> B.ByteString -> Either Text Clx
 readPieces fib table
-  | fibVersion fib == Word8 = readClx Word8 table (fcLcb fib FcClx)
+  | fibVersion fib == Word8 = readClx Word8 FcCompressed table (fcLcb fib FcClx)
   | fibComplex fib, snd (fcLcb fib FcClx) > 0 =
-      readClx (fibVersion fib) table (fcLcb fib FcClx)
+      readClx (fibVersion fib) (textCharset fib) table (fcLcb fib FcClx)
   | otherwise = Right Clx
       { clxGrpprls = []
       , clxPieces = [ Piece { pcCpStart = 0
@@ -74,13 +87,15 @@ readPieces fib table
                             , pcFc = fibFcMin fib
                             , pcCompressed = True
                             , pcPrm = 0
-                            , pcCharset = Cp1252 } ] }
+                            , pcCharset = textCharset fib } ] }
 
 -- | Parse a Clx from the table stream at the given offset and size: any
 -- number of Prc records (0x01, a 2-byte size, a grpprl), then a Pcdt
 -- (0x02, a size -- 2 bytes in Word 1 and 2, otherwise 4 -- and a PlcPcd).
-readClx :: WordVersion -> B.ByteString -> (Int, Int) -> Either Text Clx
-readClx version table (fc, lcb) = slice fc lcb table >>= runGetStrict (clx [])
+readClx :: WordVersion -> Charset -> B.ByteString -> (Int, Int)
+        -> Either Text Clx
+readClx version charset table (fc, lcb) =
+  slice fc lcb table >>= runGetStrict (clx [])
   where
     clx acc = do
       clxt <- getWord8
@@ -93,14 +108,14 @@ readClx version table (fc, lcb) = slice fc lcb table >>= runGetStrict (clx [])
           lcbPlc <- if version <= Word2
                        then fromIntegral <$> getWord16le
                        else fromIntegral <$> getWord32le
-          pieces <- isolate lcbPlc (plcPcd version lcbPlc)
+          pieces <- isolate lcbPlc (plcPcd version charset lcbPlc)
           return Clx { clxGrpprls = reverse acc, clxPieces = pieces }
         _ -> fail "invalid Clx in table stream"
 
 -- | A PlcPcd: n+1 CPs, then n 8-byte Pcds (2 bytes of flags, an
 -- FcCompressed, and a Prm).
-plcPcd :: WordVersion -> Int -> Get [Piece]
-plcPcd version lcbPlc = do
+plcPcd :: WordVersion -> Charset -> Int -> Get [Piece]
+plcPcd version charset lcbPlc = do
   let n = (lcbPlc - 4) `div` 12
   when (n < 0) $ fail "invalid PlcPcd"
   cps <- replicateM (n + 1) (fromIntegral <$> getWord32le)
@@ -119,14 +134,14 @@ plcPcd version lcbPlc = do
                             , pcFc = if compressed then fc `div` 2 else fc
                             , pcCompressed = compressed
                             , pcPrm = prm
-                            , pcCharset = FcCompressed }
+                            , pcCharset = charset }
               -- before Word 97, the FC is a plain byte offset of 8-bit text
               else Piece { pcCpStart = cp0
                          , pcCpEnd = max cp0 cp1
                          , pcFc = fromIntegral fcc
                          , pcCompressed = True
                          , pcPrm = prm
-                         , pcCharset = Cp1252 }
+                         , pcCharset = charset }
          |((cp0, cp1), (fcc, prm)) <- zip (zip cps (drop 1 cps)) pcds ]
 
 -- | Text of the CP range @[start, end)@.  Parts of the range not covered
@@ -140,16 +155,22 @@ cpText wordDoc pieces (start, end) =
 pieceText :: B.ByteString -> Piece -> Int -> Int -> Text
 pieceText wordDoc p s e
   | pcCompressed p =
-      T.pack . map decode . B.unpack $
+      decodeCharset (pcCharset p) $
         B.take (e - s) (B.drop (pieceFc p s) wordDoc)
   | otherwise =
       decodeUtf16LEWith lenientDecode $
         B.take (2 * (e - s)) (B.drop (pieceFc p s) wordDoc)
+
+-- | Decode 8-bit text; each byte gives one character.
+decodeCharset :: Charset -> B.ByteString -> Text
+decodeCharset charset = T.pack . map decode . B.unpack
   where
-    decode = case pcCharset p of
+    decode = case charset of
                FcCompressed   -> decodeCompressed
                Cp1252         -> decodeCp1252
                DosCodePage cp -> decodeDos cp
+               MacRoman       -> decodeMacRoman
+               MacWord        -> decodeMacWord
 
 -- | The FC (byte offset in WordDocument) of a CP within a piece.
 pieceFc :: Piece -> Int -> Int
@@ -221,6 +242,47 @@ decodeDos codePage w
       0x0F -> '\x2014'  -- em dash
       0x1F -> '\x1F'    -- optional hyphen
       _    -> '\0'      -- page number, date, time, sequence marks
+
+-- | Decode a byte of MacRoman text.
+decodeMacRoman :: Word8 -> Char
+decodeMacRoman w
+  | w >= 0x80 = T.index macRoman (fromIntegral w - 0x80)
+  | otherwise = chr (fromIntegral w)
+
+-- | Decode a byte of Word for Macintosh 4 or 5 text.  As in 'decodeDos',
+-- control characters are mapped to those with the same meaning in later
+-- versions.
+decodeMacWord :: Word8 -> Char
+decodeMacWord w
+  | w >= 0x20 = decodeMacRoman w
+  | otherwise = case w of
+      0x01 -> '\x01'    -- picture
+      0x05 -> '\x02'    -- footnote reference
+      0x06 -> '\\'      -- formula character
+      0x07 -> '\x07'    -- end of table cell or row
+      0x09 -> '\t'
+      0x0B -> '\x0B'    -- line break
+      0x0C -> '\x0C'    -- section or page break
+      0x0D -> '\r'      -- paragraph end
+      0x11 -> '\x2318'  -- command key
+      0x1E -> '\x1E'    -- nonbreaking hyphen
+      0x1F -> '\x1F'    -- optional hyphen
+      _    -> '\0'      -- page number, dates, times
+
+-- | The byte that represents a character in MacRoman, as a character;
+-- characters not in MacRoman are unchanged.  This is for text in symbol
+-- fonts, which don't use the MacRoman character set.
+macRomanCode :: Char -> Char
+macRomanCode c
+  | c < '\x80' = c
+  | otherwise = maybe c (chr . (+ 0x80)) (T.findIndex (== c) macRoman)
+
+-- | The upper half of MacRoman.
+macRoman :: Text
+macRoman =
+  "ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü†°¢£§•¶ß®©™´¨≠ÆØ\
+  \∞±≤≥¥µ∂∑∏π∫ªºΩæø¿¡¬√ƒ≈∆«»…\x00A0ÀÃÕŒœ–—“”‘’÷◊ÿŸ⁄¤‹›ﬁﬂ\
+  \‡·‚„‰ÂÊÁËÈÍÎÏÌÓÔ\xF8FFÒÚÛÙıˆ˜¯˘˙˚¸˝˛ˇ"
 
 -- | The upper halves of code pages 437 and 850.
 cp437, cp850 :: Text
