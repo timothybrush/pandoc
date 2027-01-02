@@ -45,8 +45,8 @@ import Text.DocTemplates (Context(..), FromContext(lookupContext), Val(..))
 import qualified Data.Map as M
 import qualified Data.HashMap.Strict.InsOrd as OM
 import Text.Collate.Lang (renderLang)
-import Text.Pandoc.Class.PandocMonad (PandocMonad, getPOSIXTime, lookupEnv,
-                                      report, toLang)
+import Text.Pandoc.Class (PandocMonad, getPOSIXTime, lookupEnv,
+                          report, toLang, setVerbosity)
 import Text.Pandoc.Definition
 import Text.Pandoc.Highlighting (formatLaTeXBlock, formatLaTeXInline, highlight,
                                  defaultStyle, styleToLaTeX)
@@ -330,8 +330,11 @@ pandocToLaTeX options (Pandoc meta blocks) = do
   return $ renderWithTemplate options context' main
 
 inlinesToPlain :: PandocMonad m => [Inline] -> LW m Text
-inlinesToPlain ils = T.foldl' go mempty . T.strip <$>
-  writePlain def{ writerWrapText = WrapNone } (Pandoc nullMeta [Plain ils])
+inlinesToPlain ils = do
+  setVerbosity ERROR
+  T.foldl' go mempty . T.strip <$>
+    writePlain def{ writerWrapText = WrapNone }
+     (Pandoc nullMeta [Plain (walk deNote ils)])
  where
    go t c
      | c `elem` ("{}#%&$_" :: [Char]) = t <> T.singleton '\\' <> T.singleton c
@@ -819,24 +822,25 @@ sectionHeader classes ident level lst = do
   let unnumbered = "unnumbered" `elem` classes
   let unlisted = "unlisted" `elem` classes
   txt <- inlineListToLaTeX lst
-  plain <- inlinesToPlain (walk deNote lst)
-  let removeInvalidInline (Note _)             = []
-      removeInvalidInline (Span (id', _, _) _) | not (T.null id') = []
-      removeInvalidInline Image{}            = []
-      removeInvalidInline x                    = [x]
-  let lstNoNotes = foldr (mappend . (\x -> walkM removeInvalidInline x)) mempty lst
+  let deLink (Link _ ils _) = ils
+      deLink x = [x]
   -- footnotes in sections don't work (except for starred variants)
   -- unless you specify an optional argument:
   -- \section[mysec]{mysec\footnote{blah}}
-  optional <- if unnumbered || lstNoNotes == lst || null lstNoNotes
-                 then return empty
-                 else
-                   brackets <$> inlineListToLaTeX lstNoNotes
-  let contents = if render Nothing txt == plain
-                    then braces txt
-                    else braces (text "\\texorpdfstring"
-                         <> braces txt
-                         <> braces (literal plain))
+  plainTitle <- inlinesToPlain lst
+  let texorpdfstring renderedTeX plainText
+        | render Nothing renderedTeX == plainText = renderedTeX
+        | otherwise = text "\\texorpdfstring"
+             <> braces renderedTeX
+             <> braces (literal plainText)
+  optional <- if unnumbered
+                 then pure Nothing
+                 else do
+                   txtNoNotes <- inlineListToLaTeX (walk deNote lst)
+                   if txtNoNotes == txt && render Nothing txt == plainTitle
+                       then pure Nothing
+                       else pure $ Just $ texorpdfstring txtNoNotes plainTitle
+  let contents = texorpdfstring txt plainTitle
   book <- gets stHasChapters
   opts <- gets stOptions
   let topLevelDivision = if book && writerTopLevelDivision opts == TopLevelDefault
@@ -869,14 +873,19 @@ sectionHeader classes ident level lst = do
                   else empty
   lab <- labelFor ident
   let star = if unnumbered then text "*" else empty
-  let title = star <> optional <> contents
+  let optional' = case optional of
+                    Nothing -> mempty
+                    Just x | x == contents -> mempty
+                    Just x -> brackets x
+  let title = star <> optional' <> braces contents
   tocEntry <- if unnumbered && not unlisted
                  then do
-                   txtNoLinksNoNotes <- inlineListToLaTeX
-                                          (removeLinks lstNoNotes)
+                   let lst' = walk deNote $ walk (concatMap deLink) lst
+                   tocTxt <- inlineListToLaTeX lst'
+                   plainTocTxt <- inlinesToPlain lst'
                    pure $ "\\addcontentsline{toc}" <>
                             braces (text sectionType) <>
-                            braces txtNoLinksNoNotes
+                            braces (texorpdfstring tocTxt plainTocTxt)
                  else pure empty
   return $ if level' > 5
               then txt
