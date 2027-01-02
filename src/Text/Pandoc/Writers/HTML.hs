@@ -86,6 +86,7 @@ import Text.XML.Light (elChildren, unode, unqual)
 import qualified Text.XML.Light as XML
 import Text.XML.Light.Output
 import Data.String (fromString)
+import Control.Monad.State (runState)
 
 data WriterState = WriterState
     { stNotes        :: [Html]  -- ^ List of notes
@@ -1698,10 +1699,21 @@ inlineToHtml opts inline = do
                         -- We need to remove links from link text, because an
                         -- <a> element is not allowed inside another <a>
                         -- element.
-                        linkText <- inlineListToHtml opts (removeLinks txt)
-                        obfuscateLink opts attr linkText s
+                        -- Notes are rendered as links in HTML, and we
+                        -- can't have links inside links, so we extract
+                        -- the notes and render them after the link (#12317):
+                        let (txt', notes') = extractNotesAndRemoveLinks txt
+                        linkText <- inlineListToHtml opts txt'
+                        notesText <- inlineListToHtml opts notes'
+                        linkRendered <- obfuscateLink opts attr linkText s
+                        pure $ linkRendered <> notesText
     (Link (ident,classes,kvs) txt (s,tit)) -> do
-                        linkText <- inlineListToHtml opts (removeLinks txt)
+                        -- Notes are rendered as links in HTML, and we
+                        -- can't have links inside links, so we extract
+                        -- the notes and render them after the link (#12317):
+                        let (txt', notes') = extractNotesAndRemoveLinks txt
+                        linkText <- inlineListToHtml opts txt'
+                        notesText <- inlineListToHtml opts notes'
                         slideVariant <- gets stSlideVariant
                         let s' = case T.uncons s of
                                    Just ('#',xs) -> let prefix = if slideVariant == RevealJsSlides
@@ -1712,9 +1724,10 @@ inlineToHtml opts inline = do
                         let link = H.a ! A.href (toValue $ toURI html5 s')
                                        $ linkText
                         link' <- addAttrs opts (ident, classes, kvs) link
-                        return $ if T.null tit
-                                    then link'
-                                    else link' ! A.title (toValue tit)
+                        return $ (if T.null tit
+                                     then link'
+                                     else link' ! A.title (toValue tit))
+                               <> notesText
     (Image attr@(_, _, attrList) txt (s, tit)) -> do
                         epubVersion <- gets stEPUBVersion
                         let alternate = stringifyInlines txt
@@ -1948,3 +1961,12 @@ hasVariable var = checkVar
    checkVar (DT.Concat t1 t2) = checkVar t1 || checkVar t2
    checkVar (DT.Literal _) = False
    checkVar DT.Empty = False
+
+-- | Extract the notes and remove links from inline content.
+-- Return (cleaned content, notes).
+extractNotesAndRemoveLinks :: [Inline] -> ([Inline], [Inline])
+extractNotesAndRemoveLinks ils = runState (walkM go ils) []
+ where
+   go (Link _ ils' _) = pure $ Span nullAttr ils'
+   go x@(Note{}) = Str "" <$ modify (x:)
+   go x = pure x
